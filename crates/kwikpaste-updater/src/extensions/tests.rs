@@ -125,11 +125,6 @@ fn unreachable_catalog_preserves_installed_extension() {
     assert!(!status[0].update_available);
     assert_eq!(core.core.installed_extensions()["ocr"].version, "2.0.0");
     assert!(!core.core.installed_extensions()["ocr"].enabled);
-    assert!(
-        server.requests()[0]
-            .line
-            .contains(&format!("target={}", crate::target::extension_target()))
-    );
     assert!(core.block_on(manager.refresh()).is_err());
     let status = manager.status();
     assert!(matches!(status[0].operation, OperationState::Error { .. }));

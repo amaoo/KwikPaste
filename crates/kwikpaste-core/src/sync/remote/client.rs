@@ -12,8 +12,19 @@ use serde_json::json;
 
 use super::state::ServerConfig;
 
-/// 官方服务器。
-pub(super) const OFFICIAL_URL: &str = "https://sync.fastthree.com";
+/// 「官方服务器」地址，编译期由 `KWIKPASTE_SYNC_OFFICIAL_URL` 决定；自建发布工作流会把它指向
+/// 自建服务端（默认本机地址），因此打出来的包不会保留官方域名。变量存在但为空时按本机处理，
+/// 不回落到官方域名；变量完全不存在才沿用上游默认值。
+pub(super) const OFFICIAL_URL: &str = match option_env!("KWIKPASTE_SYNC_OFFICIAL_URL") {
+    Some(url) => {
+        if url.is_empty() {
+            "http://127.0.0.1:8686"
+        } else {
+            url
+        }
+    }
+    None => "https://sync.fastthree.com",
+};
 /// 本机支持的协议版本。
 pub(super) const PROTOCOL: u32 = 1;
 /// 帧头上限。
@@ -30,7 +41,8 @@ const UPLOAD_MIN_RATE: usize = 64 * 1024;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(90);
 const FRAMES_CONTENT_TYPE: &str = "application/x-kwikpaste-frames";
 
-/// 官方服务器地址；只有调试构建认 `KWIKPASTE_SYNC_OFFICIAL_URL`，本机跑服务端做端到端测试用。
+/// 官方服务器地址；发布构建用编译期写死的地址，调试构建还可以用环境变量临时换掉，
+/// 方便本机跑服务端做端到端测试。
 pub(super) fn official_url() -> String {
     #[cfg(debug_assertions)]
     if let Ok(url) = std::env::var("KWIKPASTE_SYNC_OFFICIAL_URL") {

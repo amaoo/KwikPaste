@@ -155,14 +155,15 @@ pub fn encode(payload: &Payload) -> Result<Vec<u8>> {
     }
 }
 
-/// 仅 debug 接受显式开发端点；发布构建始终使用固定线上地址。
+/// 仅 debug 接受显式开发端点；发布构建只有在打开 `KWIKPASTE_TELEMETRY` 时才把反馈发往线上，
+/// 否则返回 `NoEndpoint`，界面照常提供「另存为文件」。
 fn endpoint() -> Option<String> {
     if cfg!(debug_assertions) {
         return std::env::var("KWIKPASTE_FEEDBACK_ENDPOINT")
             .ok()
             .filter(|value| !value.trim().is_empty());
     }
-    Some(ENDPOINT.to_owned())
+    crate::dist::TELEMETRY.then(|| ENDPOINT.to_owned())
 }
 
 /// 在 Tokio runtime 内调用；请求不重试、不跟随重定向，避免附件被转发到别的主机。

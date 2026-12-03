@@ -33,6 +33,8 @@ env:
 jobs:
   prepare:
     name: Prepare
+    # 只在官方仓库发布；fork 请用 fork-release.yml。
+    if: github.repository == 'ManSanDADADA/KwikPaste'
     runs-on: ubuntu-latest
     outputs:
       dry_run: ${{ steps.version.outputs.dry_run }}

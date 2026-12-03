@@ -15,6 +15,7 @@
 
 mod announcement;
 mod channel;
+mod dist;
 mod download;
 pub mod extensions;
 pub mod feedback;
@@ -56,8 +57,10 @@ use download::Package;
 use handoff::{Handoff, Launcher, SystemLauncher};
 use usage::UsageState;
 
-/// 发行说明页。
-const RELEASE_NOTES_URL: &str = "https://github.com/ManSanDADADA/KwikPaste/releases/tag/v";
+/// 发行说明页；跟着分发仓库走。
+fn release_notes_url() -> String {
+    format!("https://github.com/{}/releases/tag/v", dist::REPO)
+}
 
 /// 更新器需要宿主做的事：静默更新的空闲查询，以及非静默更新与公告的 UI。
 pub trait UpdaterUi: Send + Sync + 'static {
@@ -594,7 +597,7 @@ impl Inner {
             target: candidate.target.clone(),
             download_url: candidate.platform.url.to_string(),
             downloaded: pending.package.is_some(),
-            release_notes_url: format!("{RELEASE_NOTES_URL}{}", candidate.version),
+            release_notes_url: format!("{}{}", release_notes_url(), candidate.version),
         }
     }
 

@@ -6,9 +6,13 @@ use gpui::SharedString;
 use super::schema::{Control, Options, Section, Setting, Tab, TabId};
 use crate::i18n::{t, t_args};
 
-/// 官网与源码仓库：关于页两行的说明直接显示网址。
-pub const WEBSITE_URL: &str = "https://paste.fastthree.com";
-pub const REPOSITORY_URL: &str = "https://github.com/ManSanDADADA/KwikPaste";
+/// 关于页两行的说明直接显示网址。自建构建由 `KWIKPASTE_DIST_URL` 指向自己的仓库，
+/// 未设置时也只用上游的 GitHub 地址，不指向任何 fastthree 域名。
+pub const WEBSITE_URL: &str = match option_env!("KWIKPASTE_DIST_URL") {
+    Some(url) => url,
+    None => "https://github.com/ManSanDADADA/KwikPaste",
+};
+pub const REPOSITORY_URL: &str = WEBSITE_URL;
 /// 同步服务端仓库，README 开头就是自部署教程。
 pub const SYNC_SERVER_URL: &str = "https://github.com/ManSanDADADA/KwikPaste-sync-server";
 

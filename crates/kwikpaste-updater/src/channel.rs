@@ -1,8 +1,8 @@
 //! 读哪份清单、清单里的版本能不能装。
 //!
 //! 2.x 只有一个更新渠道：发布了哪个版本（包括 `-beta.N` / `-rc.N`），所有 2.x 客户端就更新到它。
-//! 先读七牛 CDN（国内可达）的 `kwikpaste/v2/stable/latest.json`，失败再读 GitHub 的 `channel-v2-stable`
-//! 发布里的 `latest-v2.json`。地址里的 `stable` 是早先分渠道时留下的名字，2.0.0-beta.1 总会读它，所以不改。
+//! 清单固定从分发仓库（`dist::REPO`）的 `channel-v2-stable` release 读取 `latest-v2.json`；
+//! 自建构建由 `KWIKPASTE_DIST_REPO` 指定仓库，默认指向上游。
 //! GitHub 上 2.x 的资产永远不叫 `latest.json`：老客户端的备用地址是 `releases/latest/download/latest.json`，
 //! 万一哪个 2.x 发布被标成 latest 也不会被读到。**绝不读 1.x 的旧地址**（`kwikpaste/{stable,beta,nightly}/latest.json`
 //! 与 GitHub 的 `latest`、`channel-beta`、`channel-nightly`），那里只有 1.x。
@@ -16,14 +16,10 @@ use url::Url;
 use crate::manifest::{self, PlatformRelease, Release};
 use crate::os::OsVersion;
 
-const ENDPOINTS: &[&str] = &[
-    "https://dl.fastthree.com/kwikpaste/v2/stable/latest.json",
-    "https://github.com/ManSanDADADA/KwikPaste/releases/download/channel-v2-stable/latest-v2.json",
-];
 /// 清单正文上限，防止把一个误配置成大文件的地址整个读进内存。
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
-/// 按优先级排列的镜像地址；`e2e-overrides` 下可以用环境变量换成单个测试地址。
+/// 清单地址；`e2e-overrides` 下可以用环境变量换成单个测试地址。
 pub(crate) fn endpoints() -> anyhow::Result<Vec<Url>> {
     if let Some(endpoint) = crate::overrides::var(crate::overrides::ENDPOINT) {
         return Ok(vec![
@@ -31,10 +27,13 @@ pub(crate) fn endpoints() -> anyhow::Result<Vec<Url>> {
         ]);
     }
 
-    ENDPOINTS
-        .iter()
-        .map(|endpoint| Url::parse(endpoint).context("invalid update endpoint"))
-        .collect()
+    let url = format!(
+        "https://github.com/{}/releases/download/{}/{}",
+        crate::dist::REPO,
+        crate::dist::UPDATE_TAG,
+        crate::dist::UPDATE_ASSET
+    );
+    Ok(vec![Url::parse(&url).context("invalid update endpoint")?])
 }
 
 /// 挑选条件：当前版本、本机系统与平台键。
@@ -208,17 +207,11 @@ mod tests {
         }
         let all = endpoints().unwrap();
 
-        assert_eq!(all.len(), 2);
+        assert_eq!(all.len(), 1);
         for url in &all {
             assert_eq!(url.scheme(), "https", "{url}");
-            let path = url.path();
-            assert!(
-                path.contains("/v2/") || path.contains("/channel-v2-"),
-                "{url}"
-            );
-            if url.host_str() == Some("github.com") {
-                assert!(path.ends_with("/latest-v2.json"), "{url}");
-            }
+            assert!(url.path().contains("/channel-v2-"), "{url}");
+            assert!(url.path().ends_with("/latest-v2.json"), "{url}");
         }
         for legacy in [
             "https://dl.fastthree.com/kwikpaste/stable/latest.json",

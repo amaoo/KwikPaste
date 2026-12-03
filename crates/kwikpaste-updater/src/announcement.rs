@@ -141,7 +141,8 @@ pub(crate) struct Sources {
     snapshot: Option<Url>,
 }
 
-/// 开发构建默认不拉，避免本地调试混进线上统计；`e2e-overrides` 下可以指定接口地址（只读它，不读快照）。
+/// 开发构建默认不拉，避免本地调试混进线上统计；自建构建没有打开 `KWIKPASTE_TELEMETRY` 时也不拉，
+/// 公告的事件上报随之一并停用。`e2e-overrides` 下可以指定接口地址（只读它，不读快照）。
 fn sources(env: AppEnv) -> Option<Sources> {
     if let Some(endpoint) = crate::overrides::var(crate::overrides::ANNOUNCEMENT_ENDPOINT) {
         return Url::parse(&endpoint).ok().map(|api| Sources {
@@ -149,7 +150,7 @@ fn sources(env: AppEnv) -> Option<Sources> {
             snapshot: None,
         });
     }
-    (env == AppEnv::Prod).then(|| Sources {
+    (env == AppEnv::Prod && crate::dist::TELEMETRY).then(|| Sources {
         api: Url::parse(ENDPOINT).expect("valid announcement endpoint"),
         snapshot: Url::parse(SNAPSHOT).ok(),
     })

@@ -24,7 +24,16 @@ const KNOWN: &[(&str, u32)] = &[
 ];
 const DAILY: Duration = Duration::from_secs(24 * 60 * 60);
 #[cfg(not(debug_assertions))]
-const ENDPOINT: &str = "https://paste.fastthree.com/api/v1/extensions";
+/// 扩展目录：分发仓库 `channel-ext` release 里按目标平台拆分的 JSON。
+/// 每个文件只列该平台可用的扩展，所以地址里已经带了 target，不再挂查询参数。
+fn catalog_endpoint() -> String {
+    format!(
+        "https://github.com/{}/releases/download/{}/extensions-{}.json",
+        crate::dist::REPO,
+        crate::dist::EXTENSION_TAG,
+        crate::target::extension_target()
+    )
+}
 #[cfg(any(not(debug_assertions), test))]
 const MAX_EXTENSION_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -109,7 +118,7 @@ impl ExtensionManager {
         let source = Source::Remote {
             client,
             public_key,
-            endpoint: ENDPOINT.to_owned(),
+            endpoint: catalog_endpoint(),
         };
         Self::with_source(core, ui, source)
     }
@@ -232,10 +241,7 @@ impl ExtensionManager {
             Source::Remote {
                 client, endpoint, ..
             } => {
-                let mut endpoint = url::Url::parse(endpoint).map_err(anyhow::Error::from)?;
-                endpoint
-                    .query_pairs_mut()
-                    .append_pair("target", &crate::target::extension_target());
+                let endpoint = url::Url::parse(endpoint).map_err(anyhow::Error::from)?;
                 let response = client
                     .get(endpoint)
                     .timeout(crate::http::REQUEST_TIMEOUT)

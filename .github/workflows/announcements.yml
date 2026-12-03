@@ -34,6 +34,8 @@ env:
 jobs:
   mirror:
     name: Mirror announcements
+    # 只在官方仓库同步公告；fork 不需要，也没有七牛凭据。
+    if: github.repository == 'ManSanDADADA/KwikPaste'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

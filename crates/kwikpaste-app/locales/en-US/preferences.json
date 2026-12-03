@@ -246,7 +246,7 @@
       "collect": "Couldn't collect diagnostics.",
       "descriptionLength": "Describe the problem in up to 5,000 characters.",
       "email": "That email address doesn't look right.",
-      "noEndpoint": "This development build has no feedback service configured.",
+      "noEndpoint": "This build has no feedback service configured; save the report to a file instead.",
       "offline": "Can't reach the feedback service. Check your network connection.",
       "rateLimited": "Too many reports today. Try again tomorrow.",
       "rejected": "The feedback service didn't accept this report.",

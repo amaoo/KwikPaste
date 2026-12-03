@@ -38,6 +38,8 @@ env:
 jobs:
   publish:
     name: Publish 2.x update channels
+    # 只在官方仓库镜像到七牛；fork 的更新清单由 fork-release.yml 直接放进 Releases。
+    if: github.repository == 'ManSanDADADA/KwikPaste'
     runs-on: ubuntu-latest
     steps:
       - name: Resolve release

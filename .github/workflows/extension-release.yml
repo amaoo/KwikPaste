@@ -25,6 +25,8 @@ concurrency:
 
 jobs:
   prepare:
+    # 只在官方仓库发布；fork 请用 fork-extensions.yml。
+    if: github.repository == 'ManSanDADADA/KwikPaste'
     runs-on: ubuntu-latest
     outputs:
       id: ${{ steps.extension.outputs.id }}

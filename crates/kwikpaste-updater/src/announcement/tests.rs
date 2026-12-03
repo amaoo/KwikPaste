@@ -280,9 +280,14 @@ fn development_builds_do_not_fetch_by_default() {
         return;
     }
     assert!(sources(AppEnv::Dev).is_none());
-    let prod = sources(AppEnv::Prod).unwrap();
-    assert_eq!(prod.api.as_str(), ENDPOINT);
-    assert_eq!(prod.snapshot.unwrap().as_str(), SNAPSHOT);
+    let prod = sources(AppEnv::Prod);
+    if crate::dist::TELEMETRY {
+        let prod = prod.expect("telemetry builds fetch announcements");
+        assert_eq!(prod.api.as_str(), ENDPOINT);
+        assert_eq!(prod.snapshot.unwrap().as_str(), SNAPSHOT);
+    } else {
+        assert!(prod.is_none(), "fork builds must not fetch announcements");
+    }
 }
 
 #[test]

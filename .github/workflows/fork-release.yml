@@ -1,0 +1,270 @@
+name: Fork Release
+
+# 自建发布：安装包、更新清单都只走本仓库的 GitHub Releases，不向 fastthree 发送任何请求。
+#
+# 触发：手动运行。不要推送 v2.* 标签，上游的 native-release.yml 只在 ManSanDADADA/KwikPaste 里跑。
+#
+# 需要的仓库 Secrets：
+#   TAURI_SIGNING_PRIVATE_KEY           minisign 私钥文件内容（pnpm tauri signer generate 生成）
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  私钥口令，没有口令时随便填一个非空值
+#   KWIKPASTE_UPDATER_PUBKEY            .key.pub 文件内容（原样粘贴，工作流会按仓库格式做 base64）
+# 可选：
+#   MACOS_SIGNING_CERTIFICATE(_PASSWORD)  macOS 正式签名；不填则 ad-hoc 签名，首次打开需右键「打开」
+#
+# 产物：
+#   release v{版本}                安装包与签名
+#   release channel-v2-stable      latest-v2.json（客户端读的更新清单）
+#
+# 版本号来自 Cargo.toml 的 [workspace.package] version，和上游同步后自动跟随。
+#
+# 一键跟进上游：运行 Fork Sync 工作流，它会合并上游 main 后自动触发本工作流与 Fork Extensions。
+
+"on":
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: "标记为预发布"
+        type: boolean
+        default: false
+      sync_official_url:
+        description: "远程同步里「官方服务器」的地址；留默认即指向本机自部署服务端，不会连官方域名"
+        type: string
+        default: "http://127.0.0.1:8686"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # 自建构建：更新与扩展都从本仓库取；不设置 KWIKPASTE_TELEMETRY，统计/公告/反馈全部停用。
+  KWIKPASTE_DIST_REPO: ${{ github.repository }}
+  KWIKPASTE_DIST_URL: https://github.com/${{ github.repository }}
+  # 「官方服务器」在自建包里指向自建同步服务端，编译期写死，运行时不会连官方域名。
+  KWIKPASTE_SYNC_OFFICIAL_URL: ${{ inputs.sync_official_url }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(node --input-type=module -e "import { workspaceVersion } from './scripts/release/package-native.mjs'; console.log(workspaceVersion());")"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "tag=v${version}" >> "${GITHUB_OUTPUT}"
+          echo "v${version}"
+
+  build:
+    name: Build ${{ matrix.label }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Apple Silicon
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - label: macOS Intel
+            os: macos-latest
+            target: x86_64-apple-darwin
+          - label: Windows x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - label: Windows ARM64
+            os: windows-latest
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      UPDATER_PUBKEY: ${{ secrets.KWIKPASTE_UPDATER_PUBKEY }}
+      MACOS_CERT: ${{ secrets.MACOS_SIGNING_CERTIFICATE }}
+      MACOS_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERTIFICATE_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check signing secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${TAURI_SIGNING_PRIVATE_KEY}" || { echo "::error::Missing secret TAURI_SIGNING_PRIVATE_KEY"; exit 1; }
+          test -n "${UPDATER_PUBKEY}" || { echo "::error::Missing secret KWIKPASTE_UPDATER_PUBKEY (contents of the .key.pub file)"; exit 1; }
+          # 仓库里的 pubkey.txt 是「公钥文本再 base64」的形式（verify.rs 会先解一层）。
+          printf '%s' "${UPDATER_PUBKEY}" | base64 | tr -d '\n' > crates/kwikpaste-updater/pubkey.txt
+          # 打包用的 tauri.conf.json 也换成同一把公钥，否则 CLI 会拿上游公钥校验私钥而失败。
+          node --input-type=module - <<'JS'
+          import { readFileSync, writeFileSync } from 'node:fs';
+          const path = 'crates/kwikpaste-app/tauri.conf.json';
+          const config = JSON.parse(readFileSync(path, 'utf8'));
+          config.plugins.updater.pubkey = readFileSync('crates/kwikpaste-updater/pubkey.txt', 'utf8').trim();
+          writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`);
+          JS
+
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fork-release-${{ matrix.target }}
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install Tauri CLI
+        shell: bash
+        run: pnpm install --frozen-lockfile
+
+      - name: Path length guard
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $length = $env:GITHUB_WORKSPACE.Length
+          if ($length -gt 100) { throw "Checkout path '$env:GITHUB_WORKSPACE' is $length characters; the build needs it at most 100." }
+
+      - name: Pin fxc.exe
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $sdk = (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Microsoft SDKs\Windows\v10.0').InstallationFolder
+          $version = Get-ChildItem "$sdk\bin" -Directory | Where-Object Name -match '^10\.' |
+            Sort-Object { [version]$_.Name } | Select-Object -Last 1
+          $fxc = Join-Path $version.FullName 'x64\fxc.exe'
+          if (-not (Test-Path $fxc)) { throw "fxc.exe not found at $fxc" }
+          "GPUI_FXC_PATH=$fxc" >> $env:GITHUB_ENV
+
+      - name: Build
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+          CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+          MACOSX_DEPLOYMENT_TARGET: "10.15"
+        run: cargo build --locked --release -p kwikpaste-app --features production-identity --target ${{ matrix.target }}
+
+      - name: Import the macOS certificate
+        if: runner.os == 'macOS' && env.MACOS_CERT != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/macos-cert"
+          printf '%s' "${MACOS_CERT}" | openssl base64 -d -A > "${RUNNER_TEMP}/macos-cert/kwikpaste-macos.p12"
+          printf '%s' "${MACOS_CERT_PASSWORD}" > "${RUNNER_TEMP}/macos-cert/password.txt"
+          keychain="${RUNNER_TEMP}/signing.keychain-db"
+          keychain_password="$(openssl rand -hex 16)"
+          security create-keychain -p "${keychain_password}" "${keychain}"
+          security set-keychain-settings -lut 21600 "${keychain}"
+          security unlock-keychain -p "${keychain_password}" "${keychain}"
+          security import "${RUNNER_TEMP}/macos-cert/kwikpaste-macos.p12" -k "${keychain}" -P "$(cat "${RUNNER_TEMP}/macos-cert/password.txt")" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${keychain_password}" "${keychain}" > /dev/null
+          security list-keychains -d user -s "${keychain}" $(security list-keychains -d user | tr -d '"')
+          rm -rf "${RUNNER_TEMP}/macos-cert"
+          echo "APPLE_SIGNING_IDENTITY=KwikPaste Code Signing" >> "${GITHUB_ENV}"
+
+      - name: Package
+        shell: bash
+        env:
+          CI: ${{ runner.os == 'macOS' && 'false' || 'true' }}
+        run: |
+          node scripts/release/package-native.mjs --target ${{ matrix.target }} --out dist \
+            --features production-identity
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.target }}
+          path: dist/KwikPaste_*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      PRERELEASE: ${{ inputs.prerelease }}
+      UPDATER_PUBKEY: ${{ secrets.KWIKPASTE_UPDATER_PUBKEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write release notes
+        shell: bash
+        run: |
+          printf 'Built from %s at %s.\n' "${GITHUB_REPOSITORY}" "${GITHUB_SHA}" > notes.md
+
+      - name: Signing key for verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${UPDATER_PUBKEY}" || { echo "::error::Missing secret KWIKPASTE_UPDATER_PUBKEY"; exit 1; }
+          # 仓库里的 pubkey.txt 是「公钥文本再 base64」的形式（verify.rs 会先解一层）。
+          printf '%s' "${UPDATER_PUBKEY}" | base64 | tr -d '\n' > crates/kwikpaste-updater/pubkey.txt
+
+      - name: Write latest-v2.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/release/v2-manifest.mjs \
+            --version "${VERSION}" \
+            --dir dist \
+            --pubkey crates/kwikpaste-updater/pubkey.txt \
+            --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" \
+            --notes notes.md \
+            --out latest-v2.json
+
+      - name: Publish the version release
+        shell: bash
+        run: |
+          set -euo pipefail
+          flags=(--title "${TAG}" --notes-file notes.md)
+          if [[ "${PRERELEASE}" == "true" ]]; then
+            flags+=(--prerelease)
+          fi
+          if gh release view "${TAG}" > /dev/null 2>&1; then
+            gh release edit "${TAG}" "${flags[@]}"
+          else
+            gh release create "${TAG}" "${flags[@]}"
+          fi
+          gh release upload "${TAG}" dist/KwikPaste_* --clobber
+
+      - name: Publish the update channel
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! gh release view channel-v2-stable > /dev/null 2>&1; then
+            gh release create channel-v2-stable --title "Update channel" --latest=false \
+              --notes "2.x 更新清单；客户端固定读这里的 latest-v2.json。"
+          fi
+          gh release upload channel-v2-stable latest-v2.json --clobber

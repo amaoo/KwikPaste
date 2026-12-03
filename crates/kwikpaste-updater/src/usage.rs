@@ -6,7 +6,7 @@
 //! 以及距上次送达的天数、新安装所在的 ISO 周和升级前的版本：服务端靠这些在不持有长期 ID 的情况下精确去重。
 //! 每日 ID 按 UTC 日轮换，不从机器指纹、账号或局域网同步身份派生；发送失败静默跳过，不影响检查更新。
 //! 状态文件 `<bootstrap>/update-usage.json` 与 1.x 共用：同一台电脑从 1.x 换到 2.0 不算新增安装。
-//! 只有发布流水线打出的包上报：本地打包、开发和测试构建都不发。
+//! 只有同时满足正式环境与 `KWIKPASTE_TELEMETRY` 的构建才上报；本地打包、开发和自建构建都不发。
 
 use std::fs;
 use std::io::Write;
@@ -28,8 +28,8 @@ const SYSTEM: &str = if cfg!(target_os = "macos") {
 } else {
     "windows"
 };
-/// `native-release.yml` 构建时设置；本机打包、自测和其它 CI 构建都没有，不会混进线上统计。
-const OFFICIAL_BUILD: bool = option_env!("KWIKPASTE_OFFICIAL_BUILD").is_some();
+/// 编译期开关：自建构建不设置 `KWIKPASTE_TELEMETRY`，统计不会离开本机。
+const TELEMETRY: bool = crate::dist::TELEMETRY;
 
 #[derive(Default)]
 pub(crate) struct UsageState {
@@ -113,12 +113,12 @@ pub(crate) fn schedule(core: &Core, state: &Arc<UsageState>) {
     });
 }
 
-/// 只有正式发布的包发往线上；`e2e-overrides` 下可以指定地址（开发构建也发）。
+/// 只有正式环境且打开了 `KWIKPASTE_TELEMETRY` 的构建才发往线上；`e2e-overrides` 下可以指定地址。
 fn endpoint(env: AppEnv) -> Option<String> {
     if let Some(endpoint) = crate::overrides::var(crate::overrides::USAGE_ENDPOINT) {
         return Some(endpoint);
     }
-    (env == AppEnv::Prod && OFFICIAL_BUILD).then(|| ENDPOINT.to_owned())
+    (env == AppEnv::Prod && TELEMETRY).then(|| ENDPOINT.to_owned())
 }
 
 /// 每日 ID 在发送前落盘，重启或发送失败都不会让同一天换出第二个 ID；送达后才记下当天和版本。
@@ -472,7 +472,7 @@ mod tests {
         );
     }
 
-    /// 开发构建和本机打的包默认不上报；只有发布流水线的正式构建发往线上（这里只比较地址，不发请求）。
+    /// 开发构建和没打开遥测的构建默认不上报；只有显式打开 `KWIKPASTE_TELEMETRY` 才发往线上（这里只比较地址，不发请求）。
     #[test]
     fn only_official_builds_report_by_default() {
         if cfg!(feature = "e2e-overrides") {
@@ -481,7 +481,7 @@ mod tests {
         assert_eq!(endpoint(AppEnv::Dev), None);
         assert_eq!(
             endpoint(AppEnv::Prod).as_deref(),
-            OFFICIAL_BUILD.then_some(ENDPOINT)
+            TELEMETRY.then_some(ENDPOINT)
         );
     }
 
