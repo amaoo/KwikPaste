@@ -4,7 +4,9 @@ pub mod process;
 mod tests;
 
 use crate::{Core, CoreEvent, Result};
-pub use kwikpaste_ext_protocol::{OCR_PROTOCOL, TRANSLATE_PROTOCOL, WETYPE_PROTOCOL};
+pub use kwikpaste_ext_protocol::{
+    OCR_PROTOCOL, SCREENSHOT_PROTOCOL, TRANSLATE_PROTOCOL, WETYPE_PROTOCOL,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -19,18 +21,52 @@ pub struct InstalledExtension {
     pub version: String,
     pub protocol: u32,
     pub enabled: bool,
+    /// 旧版只装一档，缺省时两处沿用该档。只有 PP-OCR 条目保存选择。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_usage: Option<OcrUsage>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OcrUsage {
+    history: bool,
+    screenshot: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OcrTarget {
+    History,
+    Screenshot,
+}
+
+impl InstalledExtension {
+    fn usage(&self) -> OcrUsage {
+        self.ocr_usage.unwrap_or(OcrUsage {
+            history: true,
+            screenshot: true,
+        })
+    }
+
+    pub fn selected_for(&self, target: OcrTarget) -> bool {
+        self.enabled
+            && self.protocol == OCR_PROTOCOL
+            && match target {
+                OcrTarget::History => self.usage().history,
+                OcrTarget::Screenshot => self.usage().screenshot,
+            }
+    }
 }
 
 pub type InstalledExtensions = BTreeMap<String, InstalledExtension>;
 
 pub(crate) struct ExtensionStore {
     dir: PathBuf,
+    #[cfg(any(kwikpaste_local_extensions, test))]
+    local_dir: Option<PathBuf>,
     installed: RwLock<InstalledExtensions>,
     operations: tokio::sync::Mutex<()>,
 }
 
-#[cfg(target_os = "windows")]
-const OCR_TIERS: [&str; 3] = ["ocr-tiny", "ocr-small", "ocr-medium"];
+pub const OCR_TIERS: [&str; 3] = ["ocr-tiny", "ocr-small", "ocr-medium"];
 
 fn is_ocr(id: &str) -> bool {
     id == "ocr" || is_ocr_tier(id)
@@ -54,6 +90,7 @@ fn known(id: &str) -> anyhow::Result<u32> {
         id if is_ocr_tier(id) => Ok(OCR_PROTOCOL),
         "wetype" => Ok(WETYPE_PROTOCOL),
         "translate" => Ok(TRANSLATE_PROTOCOL),
+        "screenshot" => Ok(SCREENSHOT_PROTOCOL),
         _ => anyhow::bail!("unknown extension: {id}"),
     }
 }
@@ -101,6 +138,13 @@ impl ExtensionStore {
         });
         Self {
             dir,
+            #[cfg(all(kwikpaste_local_extensions, not(test)))]
+            local_dir: std::env::current_exe()
+                .map(|exe| exe.with_file_name("local-extensions"))
+                .inspect_err(|err| log::error!("cannot locate bundled extensions: {err}"))
+                .ok(),
+            #[cfg(test)]
+            local_dir: None,
             installed: RwLock::new(installed),
             operations: Default::default(),
         }
@@ -121,30 +165,85 @@ impl ExtensionStore {
     }
 
     pub(crate) fn resolve(&self, id: &str) -> Option<PathBuf> {
-        let protocol = known(id).ok()?;
         let installed = self.installed.read().unwrap_or_else(|p| p.into_inner());
         let entry = installed.get(id)?;
-        if !entry.enabled || entry.protocol != protocol {
+        if !entry.enabled {
             return None;
         }
-        let exe = self
-            .dir
-            .join(id)
-            .join(&entry.version)
-            .join(executable_name(id).ok()?);
-        exe.is_file().then_some(exe)
+        self.installed_file(id, entry)
     }
 
-    /// Tiers choose the engine, but never enable the OCR feature themselves.
+    /// 兼容性和文件校验与启用状态分开，已禁用的模型也可以直接复用。
+    fn installed_file(&self, id: &str, entry: &InstalledExtension) -> Option<PathBuf> {
+        if entry.protocol != known(id).ok()? {
+            return None;
+        }
+        let name = executable_name(id).ok()?;
+        let installed = self.dir.join(id).join(&entry.version).join(&name);
+        if !installed.is_file() {
+            return None;
+        }
+        // 仅本地包替换执行路径。保留安装、启用、协议和模型选择的原有约束；
+        // 随包文件缺失时不悄悄运行旧版本，也不覆盖用户下载的文件。
+        #[cfg(any(kwikpaste_local_extensions, test))]
+        if let Some(dir) = &self.local_dir {
+            let local = dir.join(name);
+            return local.is_file().then_some(local);
+        }
+        Some(installed)
+    }
+
+    /// 历史识别仍由图片文字识别扩展控制，未选 PP-OCR 时使用系统引擎。
     pub(crate) fn resolve_ocr(&self) -> Option<PathBuf> {
         let system = self.resolve("ocr")?;
-        #[cfg(target_os = "windows")]
-        for id in OCR_TIERS {
-            if let Some(exe) = self.resolve(id) {
-                return Some(exe);
+        Some(
+            self.resolve_ppocr(OcrTarget::History)
+                .map_or(system, |(_, exe)| exe),
+        )
+    }
+
+    /// 截图仅接受指定的 PP-OCR 档位，模型损坏时不能换引擎。
+    pub(crate) fn resolve_ppocr(&self, target: OcrTarget) -> Option<(&'static str, PathBuf)> {
+        let entries = self.installed.read().unwrap_or_else(|p| p.into_inner());
+        let (id, entry) = OCR_TIERS
+            .into_iter()
+            .filter_map(|id| entries.get(id).map(|entry| (id, entry)))
+            .find(|(_, entry)| entry.selected_for(target))?;
+        self.installed_file(id, entry).map(|exe| (id, exe))
+    }
+
+    /// 同一次原子写入切换该用途，保留另一个用途和已下载的其他模型。
+    fn select_ocr(&self, target: OcrTarget, id: &str) -> anyhow::Result<()> {
+        let mut entries = self.list();
+        if id != "ocr" || target != OcrTarget::History {
+            anyhow::ensure!(is_ocr_tier(id), "unknown PP-OCR model");
+            let entry = entries
+                .get_mut(id)
+                .ok_or_else(|| anyhow::anyhow!("PP-OCR model is not installed"))?;
+            anyhow::ensure!(
+                self.installed_file(id, entry).is_some(),
+                "PP-OCR model is unavailable"
+            );
+            if !entry.enabled {
+                // 仅恢复本次点选的用途，不能同时改变另一处正在用的引擎。
+                entry.ocr_usage = Some(OcrUsage {
+                    history: false,
+                    screenshot: false,
+                });
+                entry.enabled = true;
             }
         }
-        Some(system)
+        for tier in OCR_TIERS {
+            if let Some(entry) = entries.get_mut(tier) {
+                let mut usage = entry.usage();
+                match target {
+                    OcrTarget::History => usage.history = tier == id,
+                    OcrTarget::Screenshot => usage.screenshot = tier == id,
+                }
+                entry.ocr_usage = Some(usage);
+            }
+        }
+        self.save(entries)
     }
 
     /// 先刷新同目录临时文件，再原子替换 installed.json。
@@ -181,30 +280,26 @@ impl ExtensionStore {
         fs::create_dir_all(self.dir.join(id).join("state"))?;
         let mut installed = self.list();
         let enabled = installed.get(id).is_none_or(|entry| entry.enabled);
+        // 更新不能改变选中状态；首次下载只给截图提供默认档，不改变历史识别的选择。
+        let ocr_usage = is_ocr_tier(id).then(|| {
+            installed.get(id).map_or_else(
+                || OcrUsage {
+                    history: false,
+                    screenshot: !installed.keys().any(|other| is_ocr_tier(other)),
+                },
+                InstalledExtension::usage,
+            )
+        });
         let previous = installed.insert(
             id.to_owned(),
             InstalledExtension {
                 version: version.to_owned(),
                 protocol,
                 enabled,
+                ocr_usage,
             },
         );
-        // Publish the new choice in the same registry transaction, before cleanup.
-        let replaced: Vec<String> = installed
-            .keys()
-            .filter(|other| is_ocr_tier(id) && other.as_str() != id && is_ocr_tier(other))
-            .cloned()
-            .collect();
-        for other in &replaced {
-            installed.remove(other);
-        }
         self.save(installed)?;
-        for other in replaced {
-            let old = self.dir.join(other);
-            if old.exists() {
-                fs::remove_dir_all(old)?;
-            }
-        }
         fs::remove_file(staged)?;
         if let Some(previous) = previous.filter(|previous| previous.version != version) {
             let old = self.dir.join(id).join(previous.version);
@@ -248,8 +343,30 @@ impl Core {
         self.0.extensions.resolve(id)
     }
 
+    /// 本地模型文件和协议都可用时才允许离线切换。
+    pub fn ocr_model_ready(&self, id: &str, entry: &InstalledExtension) -> bool {
+        is_ocr_tier(id) && self.0.extensions.installed_file(id, entry).is_some()
+    }
+
     pub fn ocr_enabled(&self) -> bool {
         self.resolve_extension("ocr").is_some()
+    }
+
+    /// 等待当前截图读完，再收回旧引擎和识别缓存。
+    pub async fn select_ocr_model(&self, target: OcrTarget, id: &str) -> Result<()> {
+        let core = self.clone();
+        let id = id.to_owned();
+        self.hop(async move {
+            let _operation = core.0.extensions.operations.lock().await;
+            let _probe = core.0.ocr.probe_lock.lock().await;
+            let _pause = core.0.ocr.suspend().await;
+            core.0.extensions.select_ocr(target, &id)?;
+            core.0.ocr.clear_support();
+            core.0.events.emit(CoreEvent::ExtensionsChanged);
+            crate::screenshot::context_changed(&core.0);
+            Ok(())
+        })
+        .await
     }
 
     /// 调用方必须先验证暂存二进制；替换文件前会停止 OCR。
@@ -281,6 +398,9 @@ impl Core {
             if id == "wetype" {
                 core.0.wetype.stop().await;
             }
+            if id == "screenshot" {
+                core.0.screenshot.stop().await;
+            }
             let _translate = if id == "translate" {
                 Some(core.0.translate.stop().await)
             } else {
@@ -295,11 +415,15 @@ impl Core {
             }
             drop(pause);
             core.0.events.emit(CoreEvent::ExtensionsChanged);
+            crate::screenshot::context_changed(&core.0);
             if is_ocr(&id) {
                 core.0.ocr.nudge();
             }
             if id == "wetype" {
                 core.0.wetype.apply(&core.0).await;
+            }
+            if id == "screenshot" {
+                core.0.screenshot.apply(&core.0).await;
             }
             result.map_err(Into::into)
         })
@@ -326,6 +450,9 @@ impl Core {
             if id == "wetype" {
                 core.0.wetype.stop().await;
             }
+            if id == "screenshot" {
+                core.0.screenshot.stop().await;
+            }
             let _translate = if id == "translate" {
                 Some(core.0.translate.stop().await)
             } else {
@@ -341,11 +468,15 @@ impl Core {
             }
             drop(pause);
             core.0.events.emit(CoreEvent::ExtensionsChanged);
+            crate::screenshot::context_changed(&core.0);
             if is_ocr(&id) {
                 core.0.ocr.nudge();
             }
             if id == "wetype" {
                 core.0.wetype.apply(&core.0).await;
+            }
+            if id == "screenshot" {
+                core.0.screenshot.apply(&core.0).await;
             }
             result.map_err(Into::into)
         })
@@ -372,6 +503,9 @@ impl Core {
             if id == "wetype" {
                 core.0.wetype.stop().await;
             }
+            if id == "screenshot" {
+                core.0.screenshot.stop().await;
+            }
             let _translate = if id == "translate" {
                 Some(core.0.translate.stop().await)
             } else {
@@ -383,11 +517,15 @@ impl Core {
             }
             drop(pause);
             core.0.events.emit(CoreEvent::ExtensionsChanged);
+            crate::screenshot::context_changed(&core.0);
             if is_ocr(&id) {
                 core.0.ocr.nudge();
             }
             if id == "wetype" {
                 core.0.wetype.apply(&core.0).await;
+            }
+            if id == "screenshot" {
+                core.0.screenshot.apply(&core.0).await;
             }
             result.map_err(Into::into)
         })

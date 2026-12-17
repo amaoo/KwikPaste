@@ -62,6 +62,7 @@ pub(crate) struct CoreInner {
     pub(crate) translate: crate::translate::TranslateService,
     pub(crate) extensions: crate::extensions::ExtensionStore,
     pub(crate) wetype: crate::wetype::WeTypeService,
+    pub(crate) screenshot: crate::screenshot::ScreenshotService,
     /// 来源应用缓存，监听与偏好页共用。
     pub(crate) apps: AppsRegistry,
     /// 局域网同步：已配对设备随 core 读入，网络部分由宿主启用。
@@ -122,6 +123,7 @@ impl Core {
                 ocr: Default::default(),
                 translate: Default::default(),
                 wetype,
+                screenshot: Default::default(),
                 extensions,
                 apps: AppsRegistry::default(),
                 sync: crate::sync::LanSyncService::new(Arc::new(peers)),
@@ -142,6 +144,7 @@ impl Core {
             inner.translate.bind(Arc::downgrade(&inner));
             inner.ocr.startup().await;
             inner.wetype.apply(&inner).await;
+            inner.screenshot.apply(&inner).await;
             if let Err(err) = inner.apps.load_from_db(&inner).await {
                 log::warn!("apps registry: initial DB load failed: {err}");
             }
@@ -166,6 +169,7 @@ impl Core {
         let core = self.clone();
         self.hop(async move {
             core.0.wetype.shutdown().await;
+            core.0.screenshot.shutdown().await;
             core.0.ocr.shutdown().await;
             let _translate = core.0.translate.stop().await;
             crate::sync::shutdown(&core.0).await;
@@ -330,6 +334,26 @@ impl Core {
             }
             core.emit_settings(&next, delta);
             Ok(next)
+        })
+        .await
+    }
+
+    /// 只保存用户刚预演的历史策略，保留其它同时变更的设置。策略已经变化时返回 false。
+    pub async fn apply_reviewed_history(&self, base: History, candidate: History) -> Result<bool> {
+        let core = self.clone();
+        self.hop(async move {
+            let delta =
+                SettingsDelta::from_patch(&serde_json::json!({"clipboard":{"history":candidate}}));
+            let Some(next) = core
+                .0
+                .settings
+                .apply_reviewed_history(&base, candidate, &delta)?
+            else {
+                return Ok(false);
+            };
+            clipboard::cleanup::request(&core.0);
+            core.emit_settings(&next, delta);
+            Ok(true)
         })
         .await
     }
@@ -648,7 +672,18 @@ impl Core {
     /// 立即按当前设置完整清理一次（用户的显式操作，自动清理暂停时也执行）。
     pub async fn run_cleanup_now(&self) -> Result<CleanupReport> {
         let core = self.clone();
-        self.hop(async move { clipboard::cleanup::run_now(&core.0).await })
+        self.hop(async move {
+            clipboard::cleanup::run_now(&core.0, None)
+                .await?
+                .ok_or_else(|| AppError::Other(anyhow::anyhow!("missing cleanup report")))
+        })
+        .await
+    }
+
+    /// 拿到清理锁后仍然是预演时的策略才执行，避免确认后套用另一份规则。
+    pub async fn run_reviewed_cleanup(&self, history: History) -> Result<Option<CleanupReport>> {
+        let core = self.clone();
+        self.hop(async move { clipboard::cleanup::run_now(&core.0, Some(history)).await })
             .await
     }
 
@@ -697,6 +732,7 @@ impl Core {
 
     fn emit_settings(&self, settings: &Settings, delta: SettingsDelta) {
         crate::sync::remote::settings_updated(&self.0);
+        crate::screenshot::context_changed(&self.0);
         self.0.events.emit(CoreEvent::SettingsUpdated {
             settings: Arc::new(settings.clone()),
             delta,

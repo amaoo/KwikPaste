@@ -3,13 +3,14 @@
 
 mod config;
 mod queue;
+mod screenshot;
 #[cfg(test)]
 mod tests;
 
 use sqlx::SqlitePool;
 
 pub use config::TranslateAiConfig;
-pub use kwikpaste_ext_protocol::TranslateFailure;
+pub use kwikpaste_ext_protocol::{TranslateFailure, HY_MT_MODELS, TOKENHUB_URL};
 pub(crate) use queue::TranslateService;
 
 use crate::clipboard::{detect_text_sub_kind, SUMMARY_MAX_CHARS};
@@ -85,6 +86,17 @@ pub fn languages(settings: &TranslateSettings, ui: Language) -> (String, String)
     };
     (first, second)
 }
+
+/// 一次翻译请求的结果。
+#[derive(Clone)]
+pub(crate) struct Piece {
+    pub text: String,
+    pub source: Option<String>,
+    pub target: String,
+    pub provider: String,
+}
+
+pub(crate) use screenshot::{translate_paragraphs, Progress};
 
 /// 类型上能不能翻译；长度另算。
 pub(crate) fn eligible(item: &ClipboardItem) -> bool {
