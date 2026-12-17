@@ -1,0 +1,244 @@
+name: Fork Extensions
+
+# 自建扩展发布：扩展二进制与目录都发到本仓库的 `channel-ext` release。
+# 客户端从 https://github.com/<repo>/releases/download/channel-ext/extensions-<target>.json 读目录。
+#
+# 触发：手动。先跑一次 Fork Release 生成应用，再跑这个；扩展版本号来自各自的 Cargo.toml。
+#
+# 需要的 Secrets 与 Fork Release 相同：
+#   TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PRIVATE_KEY_PASSWORD / KWIKPASTE_UPDATER_PUBKEY
+
+"on":
+  workflow_dispatch:
+    inputs:
+      include_wetype:
+        description: "同时构建微信输入法扩展（需要 protoc，Windows 上还要装 nasm/perl）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-extensions
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ matrix.id }} / ${{ matrix.target }}
+    if: matrix.id != 'wetype' || inputs.include_wetype
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: ocr, os: macos-latest, triple: aarch64-apple-darwin, target: darwin-aarch64 }
+          - { id: ocr, os: macos-latest, triple: x86_64-apple-darwin, target: darwin-x86_64 }
+          - { id: ocr, os: windows-latest, triple: x86_64-pc-windows-msvc, target: windows-x86_64 }
+          - { id: ocr, os: windows-latest, triple: aarch64-pc-windows-msvc, target: windows-aarch64 }
+          - { id: translate, os: macos-latest, triple: aarch64-apple-darwin, target: darwin-aarch64 }
+          - { id: translate, os: macos-latest, triple: x86_64-apple-darwin, target: darwin-x86_64 }
+          - { id: translate, os: windows-latest, triple: x86_64-pc-windows-msvc, target: windows-x86_64 }
+          - { id: translate, os: windows-latest, triple: aarch64-pc-windows-msvc, target: windows-aarch64 }
+          - { id: wetype, os: macos-latest, triple: aarch64-apple-darwin, target: darwin-aarch64 }
+          - { id: wetype, os: macos-latest, triple: x86_64-apple-darwin, target: darwin-x86_64 }
+          - { id: wetype, os: windows-latest, triple: x86_64-pc-windows-msvc, target: windows-x86_64 }
+          - { id: wetype, os: windows-latest, triple: aarch64-pc-windows-msvc, target: windows-aarch64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      EXT_ID: ${{ matrix.id }}
+      TRIPLE: ${{ matrix.triple }}
+      EXT_TARGET: ${{ matrix.target }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      UPDATER_PUBKEY: ${{ secrets.KWIKPASTE_UPDATER_PUBKEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check signing secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${TAURI_SIGNING_PRIVATE_KEY}" || { echo "::error::Missing secret TAURI_SIGNING_PRIVATE_KEY"; exit 1; }
+          test -n "${UPDATER_PUBKEY}" || { echo "::error::Missing secret KWIKPASTE_UPDATER_PUBKEY"; exit 1; }
+          # 与仓库里的 pubkey.txt 一样：公钥文本再 base64 一层。
+          printf '%s' "${UPDATER_PUBKEY}" | base64 | tr -d '\n' > crates/kwikpaste-updater/pubkey.txt
+
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          targets: ${{ matrix.triple }}
+
+      - uses: arduino/setup-protoc@v3
+        if: matrix.id == 'wetype'
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup NASM and Strawberry Perl
+        if: runner.os == 'Windows' && matrix.id == 'wetype'
+        shell: pwsh
+        run: |
+          choco install nasm --no-progress -y
+          'C:\Program Files\NASM' >> $env:GITHUB_PATH
+          'C:\Strawberry\perl\bin' >> $env:GITHUB_PATH
+          'OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe' >> $env:GITHUB_ENV
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fork-ext-${{ matrix.id }}-${{ matrix.triple }}
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install Tauri CLI
+        shell: bash
+        run: pnpm install --frozen-lockfile
+
+      - name: Build extension
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+          CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+          MACOSX_DEPLOYMENT_TARGET: "10.15"
+        run: |
+          set -euo pipefail
+          if [[ "${EXT_ID}" == wetype ]]; then
+            cargo build --locked --release --manifest-path extensions/wetype/Cargo.toml --target "${TRIPLE}"
+          else
+            cargo build --locked --release -p "kwikpaste-ext-${EXT_ID}" --target "${TRIPLE}"
+          fi
+
+      - name: Name, sign and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest="crates/kwikpaste-ext-${EXT_ID}/Cargo.toml"
+          root="target"
+          if [[ "${EXT_ID}" == wetype ]]; then
+            manifest="extensions/wetype/Cargo.toml"
+            root="extensions/wetype/target"
+          fi
+          version="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "${manifest}" | head -n 1)"
+          test -n "${version}" || { echo "::error::cannot read the version from ${manifest}"; exit 1; }
+          suffix=""
+          if [[ "${RUNNER_OS}" == Windows ]]; then suffix=".exe"; fi
+          name="KwikPaste-ext-${EXT_ID}_${version}_${EXT_TARGET}${suffix}"
+          mkdir -p dist
+          cp "${root}/${TRIPLE}/release/kwikpaste-ext-${EXT_ID}${suffix}" "dist/${name}"
+          if [[ "${RUNNER_OS}" == macOS ]]; then
+            codesign --force --sign - "dist/${name}"
+            codesign -v "dist/${name}"
+          fi
+          export NAME="${name}"
+          node --input-type=module - <<'JS'
+          import { spawnSync } from 'node:child_process';
+          import { existsSync, readFileSync } from 'node:fs';
+          import { tauriCli } from './scripts/release/package-native.mjs';
+          // tauri signer sign 只认私钥内容；仓库机密若填的是密钥文件路径，这里先读出来。
+          const key = process.env.TAURI_SIGNING_PRIVATE_KEY;
+          if (key && existsSync(key)) process.env.TAURI_SIGNING_PRIVATE_KEY = readFileSync(key, 'utf8').trim();
+          const file = `dist/${process.env.NAME}`;
+          const result = spawnSync(process.execPath, [tauriCli(), 'signer', 'sign', file], { stdio: 'inherit' });
+          if (result.error) throw result.error;
+          if (result.status !== 0) process.exit(result.status ?? 1);
+          JS
+          node --input-type=module - <<'JS'
+          import { readFileSync } from 'node:fs';
+          import { parsePublicKey, verifySignature } from './scripts/ci/lib/minisign.mjs';
+          const file = `dist/${process.env.NAME}`;
+          verifySignature(
+            readFileSync(file),
+            readFileSync(`${file}.sig`, 'utf8'),
+            parsePublicKey(readFileSync('crates/kwikpaste-updater/pubkey.txt', 'utf8')),
+          );
+          console.log(`verified ${file}`);
+          JS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ext-${{ matrix.id }}-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish catalog
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ext-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write per-target catalogs
+        shell: bash
+        run: |
+          node --input-type=module - <<'JS'
+          import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+
+          const repo = process.env.GITHUB_REPOSITORY;
+          const tag = 'channel-ext';
+          const base = `https://github.com/${repo}/releases/download/${tag}`;
+          const protocols = readFileSync('crates/kwikpaste-ext-protocol/src/lib.rs', 'utf8');
+          const protocol = (constant) => {
+            const match = new RegExp(`pub const ${constant}_PROTOCOL: u32 = ([0-9]+);`).exec(protocols);
+            if (!match) throw new Error(`missing ${constant}_PROTOCOL`);
+            return Number(match[1]);
+          };
+          const protocolFor = (id) => {
+            if (id.startsWith('ocr')) return protocol('OCR');
+            if (id === 'wetype') return protocol('WETYPE');
+            return protocol('TRANSLATE');
+          };
+
+          const namePattern = /^KwikPaste-ext-(.+)_(\d+\.\d+\.\d+(?:-[^_]+)?)_((?:windows|darwin)-[a-z0-9_]+)(\.exe)?$/;
+          const files = readdirSync('dist').filter((name) => !name.endsWith('.sig') && namePattern.test(name));
+          if (files.length === 0) throw new Error('no extension binaries found');
+
+          const targets = new Map();
+          for (const name of files) {
+            const [, id, version, target] = namePattern.exec(name);
+            if (!targets.has(target)) targets.set(target, []);
+            targets.get(target).push({
+              id,
+              version,
+              protocol: protocolFor(id),
+              size: statSync(`dist/${name}`).size,
+              signature: readFileSync(`dist/${name}.sig`, 'utf8').trim(),
+              url: `${base}/${encodeURIComponent(name)}`,
+              notesZh: `由 ${repo} 的 GitHub Actions 构建`,
+              notesEn: `Built by GitHub Actions in ${repo}`,
+            });
+          }
+
+          mkdirSync('catalogs', { recursive: true });
+          for (const [target, entries] of [...targets].sort()) {
+            entries.sort((a, b) => a.id.localeCompare(b.id));
+            const body = { extensions: entries };
+            writeFileSync(`catalogs/extensions-${target}.json`, JSON.stringify(body, null, 2));
+            console.log(`${target}: ${entries.map((entry) => entry.id).join(', ')}`);
+          }
+          JS
+
+      - name: Publish to the channel release
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! gh release view channel-ext > /dev/null 2>&1; then
+            gh release create channel-ext --title "Extension channel" --latest=false \
+              --notes "扩展二进制与目录；客户端固定读 extensions-<target>.json。"
+          fi
+          gh release upload channel-ext dist/* catalogs/* --clobber

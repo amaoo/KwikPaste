@@ -1,0 +1,138 @@
+name: Fork Sync
+
+# 一键跟进上游并重新打包。上游发布新版本后，手动跑这一条即可：
+#   合并上游 main（或指定标签）→ 校验自建开关没被冲掉 → push → 触发 Fork Release / Fork Extensions。
+#
+# 一次性准备：
+#   1. 把本仓库的自建改动（dist.rs、channel.rs、extensions.rs 等）和 fork-*.yml 提交到 fork 的默认分支；
+#   2. 按 Fork Release 顶部说明配置三个签名 Secrets；
+#   3. 需要全自动化时，把下面注释掉的 schedule 打开，之后上游有更新就会自动同步并重新打包。
+#
+# 合并冲突时工作流会直接失败并列出冲突文件，通常都是我们改过的 updater 源文件，手工解决后重跑即可。
+#
+# "on":
+#   schedule:
+#     - cron: "23 4 * * 1"
+
+"on":
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "上游分支或标签，例如 main 或 v2.0.14"
+        type: string
+        default: main
+      rebuild:
+        description: "同步后自动重新打包"
+        type: boolean
+        default: true
+      extensions:
+        description: "同时重新发布扩展"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: fork-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: ManSanDADADA/KwikPaste
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+
+      - name: Fetch upstream
+        id: fetch
+        env:
+          UPSTREAM_REF: ${{ inputs.upstream_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --prune --tags upstream
+          if git rev-parse -q --verify "refs/remotes/upstream/${UPSTREAM_REF}" >/dev/null; then
+            target="upstream/${UPSTREAM_REF}"
+          elif git rev-parse -q --verify "refs/tags/${UPSTREAM_REF}" >/dev/null; then
+            target="${UPSTREAM_REF}"
+          else
+            echo "::error::上游没有名为 ${UPSTREAM_REF} 的分支或标签"
+            exit 1
+          fi
+          echo "target=${target}" >> "${GITHUB_OUTPUT}"
+          echo "同步到 $(git rev-parse --short "${target}")"
+
+      - name: Merge upstream
+        id: merge
+        env:
+          TARGET: ${{ steps.fetch.outputs.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          before="$(git rev-parse HEAD)"
+          if ! git merge --no-edit "${TARGET}"; then
+            echo "::error::合并上游有冲突，需手工处理后重跑。冲突文件："
+            git diff --name-only --diff-filter=U
+            git merge --abort || true
+            exit 1
+          fi
+          # 扩展源码变了就顺带重发扩展，避免目录里留着旧版本。
+          if git diff --name-only "${before}" HEAD | grep -qE '^(crates/kwikpaste-ext-|extensions/|crates/kwikpaste-ext-protocol/)'; then
+            echo "extensions_changed=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "extensions_changed=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Verify the fork overrides survived
+        shell: bash
+        run: |
+          set -euo pipefail
+          check() {
+            grep -q "$2" "$1" || {
+              echo "::error::$1 缺少 $2；上游合并把自建改动冲掉了，请手工恢复后重跑"
+              exit 1
+            }
+          }
+          check crates/kwikpaste-updater/src/dist.rs 'KWIKPASTE_TELEMETRY'
+          check crates/kwikpaste-updater/src/usage.rs 'dist::TELEMETRY'
+          check crates/kwikpaste-updater/src/announcement.rs 'dist::TELEMETRY'
+          check crates/kwikpaste-updater/src/feedback.rs 'dist::TELEMETRY'
+          check crates/kwikpaste-updater/src/channel.rs 'dist::REPO'
+          check crates/kwikpaste-updater/src/extensions.rs 'EXTENSION_TAG'
+          check crates/kwikpaste-app/src/preferences/text.rs 'KWIKPASTE_DIST_URL'
+          check .github/workflows/fork-release.yml 'KWIKPASTE_DIST_REPO'
+          check .github/workflows/fork-extensions.yml 'channel-ext'
+          echo "自建开关完好：统计/公告/反馈停用，更新与扩展只走本仓库 Releases。"
+
+      - name: Push
+        shell: bash
+        run: git push origin "HEAD:${GITHUB_REF_NAME}"
+
+      - name: Trigger rebuild
+        if: inputs.rebuild
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh workflow run fork-release.yml --ref "${GITHUB_REF_NAME}"
+          if [[ "${{ inputs.extensions }}" == "true" || "${{ steps.merge.outputs.extensions_changed }}" == "true" ]]; then
+            gh workflow run fork-extensions.yml --ref "${GITHUB_REF_NAME}"
+          fi
+          echo "已触发重新打包；在 Actions 页查看进度。"
